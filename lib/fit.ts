@@ -1,0 +1,336 @@
+// lib/fit.ts — the value model, estimated on the snapshot itself.
+//
+// No protocol is named anywhere in this file. Every number comes from the snapshot's own
+// fields, and every term earns its place with a held-out test the model never sees:
+//
+//   comparables  protocols that record a token (mcap_usd > 0) with positive TVL, minus the
+//                categories the house rule never ranks (lib/model.ts, isRankable).
+//   size curve   least-squares line  log10(mcap) = intercept + slope * log10(tvl).
+//                The value if a protocol launches is 10^(intercept + slope * log10(tvl)).
+//   corrections  an age term and a 7-day-growth term, each fitted as a slope on the curve's
+//                log residual. Each is kept only if a leave-one-out holdout — refit without
+//                the row, predict it, error = max(pred/true, true/pred), median over rows —
+//                beats the model without it. The fixed multiple (median mcap/tvl) is the
+//                baseline the curve must beat.
+//   token odds   among protocols with a listed_at, the share that record a token, per age
+//                band. A pre-token protocol's implied value is its launch value times the
+//                odds of its band; an unknown age takes the overall share.
+//
+// Everything is ordinary arithmetic on the snapshot, so two runs write the same bytes.
+
+import { EXCLUDED_CATEGORY, ageDays } from './model.ts';
+import type { SnapshotProtocol } from './model.ts';
+
+/** A term of the model, with its held-out median error and whether the data kept it. */
+export interface FitTerm {
+  name: string;
+  heldout_error: number;
+  kept: boolean;
+}
+
+/** One age band's token share, counted over the snapshot's protocols. */
+export interface OddsBand {
+  label: string;
+  from_days: number;
+  to_days: number | null;
+  protocols: number;
+  with_token: number;
+  odds: number;
+}
+
+/** The estimated model. The dashboard shows it; impliedFor() applies it. */
+export interface FittedModel {
+  comparable_count: number;
+  intercept: number;
+  slope: number;
+  age_slope: number;
+  growth_slope: number;
+  multiple: number;
+  terms: FitTerm[];
+  bands: OddsBand[];
+  odds_unknown_age: number;
+  unknown_age_days: number;
+  age_range_days: number;
+  growth_scale: number;
+  growth_floor: number;
+  growth_cap: number;
+}
+
+/** One comparable protocol, reduced to the fields the fit reads. */
+interface Comparable {
+  slug: string;
+  name: string;
+  tvl_usd: number;
+  mcap_usd: number;
+  age_days: number | null;
+  change_7d: number;
+}
+
+/** One pre-token protocol, reduced to the fields impliedFor() reads. */
+export interface ScoringInput {
+  tvl_usd: number;
+  change_7d: number | null;
+  listed_at: string | null;
+}
+
+/** The per-protocol breakdown the row detail renders: TVL, then curve, then odds. */
+export interface ImpliedBreakdown {
+  age: number | null;
+  age_var: number;
+  growth_var: number;
+  curve_value: number;
+  band_label: string;
+  odds: number;
+  implied: number;
+}
+
+/** Days of age the model assumes when the snapshot has no listed_at. */
+export const UNKNOWN_AGE_DAYS = 420;
+/** Age is squashed over this many days, so a four-year-old protocol is not an outlier. */
+export const AGE_RANGE_DAYS = 1460;
+/** The growth squash scale, in per cent of weekly TVL change. */
+export const GROWTH_SCALE = 28;
+/** Weekly change is clamped to this many per cent before the squash. */
+export const GROWTH_FLOOR = -50;
+export const GROWTH_CAP = 80;
+
+const BANDS: Array<{ label: string; from: number; to: number | null }> = [
+  { label: 'under 1 year', from: 0, to: 365 },
+  { label: '1-2 years', from: 365, to: 730 },
+  { label: '2-3 years', from: 730, to: 1095 },
+  { label: 'over 3 years', from: 1095, to: null },
+];
+
+const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
+
+/** x / (1 + |x|): bounded, odd, and smooth through zero. */
+export function squash(x: number): number {
+  return x / (1 + Math.abs(x));
+}
+
+/** The growth coordinate: weekly change in per cent, clamped, scaled, squashed. */
+export function growthVar(change7d: number | null): number {
+  return squash(clamp(change7d ?? 0, GROWTH_FLOOR, GROWTH_CAP) / GROWTH_SCALE);
+}
+
+/** The age coordinate: days running with no token, squashed over AGE_RANGE_DAYS. */
+export function ageVar(ageDaysValue: number | null): number {
+  return squash(clamp(ageDaysValue ?? UNKNOWN_AGE_DAYS, 0, AGE_RANGE_DAYS) / AGE_RANGE_DAYS);
+}
+
+function mean(xs: number[]): number {
+  let s = 0;
+  for (const x of xs) s += x;
+  return s / xs.length;
+}
+
+function median(xs: number[]): number {
+  const sorted = [...xs].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** Ordinary least squares slope of ys on xs. */
+function ols(xs: number[], ys: number[]): number {
+  const mx = mean(xs);
+  const my = mean(ys);
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i < xs.length; i++) {
+    num += (xs[i]! - mx) * (ys[i]! - my);
+    den += (xs[i]! - mx) ** 2;
+  }
+  return den > 0 ? num / den : 0;
+}
+
+interface Line {
+  intercept: number;
+  slope: number;
+}
+
+/** The least-squares line log10(mcap) on log10(tvl) through `rows`. */
+function fitLine(rows: Comparable[]): Line {
+  const xs = rows.map((r) => Math.log10(r.tvl_usd));
+  const ys = rows.map((r) => Math.log10(r.mcap_usd));
+  const slope = ols(xs, ys);
+  return { intercept: mean(ys) - slope * mean(xs), slope };
+}
+
+/** The log of the curve's prediction for one comparable. */
+function logCurve(line: Line, tvl: number): number {
+  return line.intercept + line.slope * Math.log10(Math.max(tvl, 1));
+}
+
+/** Residual slopes of the log mcap on each correction variable, fitted in order. */
+function fitCorrections(rows: Comparable[], line: Line, vars: Array<(c: Comparable) => number>): number[] {
+  const residuals = rows.map((r) => Math.log10(r.mcap_usd) - logCurve(line, r.tvl_usd));
+  const slopes: number[] = [];
+  for (let k = 0; k < vars.length; k++) {
+    const v = vars[k]!;
+    // subtract the corrections already fitted, then take the slope on this one
+    const adj = rows.map((r, i) => {
+      let sub = residuals[i]!;
+      for (let j = 0; j < k; j++) sub -= slopes[j]! * vars[j]!(r);
+      return sub;
+    });
+    slopes.push(ols(rows.map((r) => v(r)), adj));
+  }
+  return slopes;
+}
+
+/**
+ * Leave-one-out median error of the model [curve, vars...]: for every comparable, refit the
+ * line and the correction slopes without it, predict it, and score max(pred/true, true/pred).
+ */
+function holdoutError(rows: Comparable[], vars: Array<(c: Comparable) => number>): number {
+  const errs: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const held = rows[i]!;
+    const others = rows.filter((_, j) => j !== i);
+    const line = fitLine(others);
+    const slopes = fitCorrections(others, line, vars);
+    let logPred = logCurve(line, held.tvl_usd);
+    for (let k = 0; k < vars.length; k++) logPred += slopes[k]! * vars[k]!(held);
+    const pred = 10 ** logPred;
+    errs.push(Math.max(pred / held.mcap_usd, held.mcap_usd / pred));
+  }
+  return median(errs);
+}
+
+/** The snapshot's comparables: priced, with TVL, in a category the house rule ranks. */
+export function comparablesOf(snapshot: { protocols: SnapshotProtocol[]; as_of: string }): Comparable[] {
+  return snapshot.protocols
+    .filter(
+      (p) =>
+        (p.mcap_usd ?? 0) > 0 &&
+        p.tvl_usd > 0 &&
+        (p.category === null || !EXCLUDED_CATEGORY.has(p.category)),
+    )
+    .map((p) => ({
+      slug: p.slug,
+      name: p.name,
+      tvl_usd: p.tvl_usd,
+      mcap_usd: p.mcap_usd!,
+      age_days: ageDays(snapshot.as_of, p.listed_at),
+      change_7d: p.change_7d ?? 0,
+    }))
+    .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+}
+
+/** Whether a protocol records a token at all, in any of the three token fields. */
+function recordsToken(p: SnapshotProtocol): boolean {
+  return p.symbol !== null || p.gecko_id !== null || p.mcap_usd !== null;
+}
+
+/** Token odds per age band, plus the overall share for unknown ages. */
+function oddsBands(snapshot: { protocols: SnapshotProtocol[]; as_of: string }): { bands: OddsBand[]; overall: number } {
+  let listed = 0;
+  let listedToken = 0;
+  const bands = BANDS.map((b) => ({
+    label: b.label,
+    from_days: b.from,
+    to_days: b.to,
+    protocols: 0,
+    with_token: 0,
+    odds: 0,
+  }));
+  for (const p of snapshot.protocols) {
+    const age = ageDays(snapshot.as_of, p.listed_at);
+    if (age === null) continue;
+    listed++;
+    const has = recordsToken(p);
+    if (has) listedToken++;
+    const at = bands.findIndex((b) => age >= b.from_days && (b.to_days === null || age < b.to_days));
+    if (at >= 0) {
+      bands[at]!.protocols++;
+      if (has) bands[at]!.with_token++;
+    }
+  }
+  for (const b of bands) b.odds = b.protocols > 0 ? b.with_token / b.protocols : 0;
+  return { bands, overall: listed > 0 ? listedToken / listed : 0 };
+}
+
+/**
+ * Estimate the model on the snapshot. The curve is kept only if it beats the fixed multiple;
+ * each correction only if the holdout error improves over the model without it.
+ */
+export function fitModel(snapshot: { protocols: SnapshotProtocol[]; as_of: string }): FittedModel {
+  const rows = comparablesOf(snapshot);
+  const { bands, overall } = oddsBands(snapshot);
+
+  const multiple = rows.length > 0 ? median(rows.map((r) => r.mcap_usd / r.tvl_usd)) : 1;
+  const baselineError =
+    rows.length > 0
+      ? median(rows.map((r) => Math.max((multiple * r.tvl_usd) / r.mcap_usd, r.mcap_usd / (multiple * r.tvl_usd))))
+      : Infinity;
+
+  const ageVarOf = (c: Comparable): number => ageVar(c.age_days);
+  const growthVarOf = (c: Comparable): number => growthVar(c.change_7d);
+
+  const curveError = rows.length > 2 ? holdoutError(rows, []) : Infinity;
+  const curveKept = curveError < baselineError;
+
+  const ageError = rows.length > 3 ? holdoutError(rows, [ageVarOf]) : Infinity;
+  const ageKept = curveKept && ageError < curveError;
+
+  const afterAge = ageKept ? [ageVarOf] : [];
+  const growthError =
+    rows.length > 3 ? holdoutError(rows, [...afterAge, growthVarOf]) : Infinity;
+  const baseError = ageKept ? ageError : curveError;
+  const growthKept = curveKept && growthError < baseError;
+
+  const line = fitLine(rows);
+  const vars = ageKept || growthKept ? (ageKept ? [ageVarOf, growthVarOf] : [growthVarOf]) : [];
+  const slopes = fitCorrections(rows, line, vars);
+  const ageSlope = ageKept ? slopes[0]! : 0;
+  const growthSlope = growthKept ? (ageKept ? slopes[1]! : slopes[0]!) : 0;
+
+  return {
+    comparable_count: rows.length,
+    intercept: line.intercept,
+    slope: line.slope,
+    age_slope: ageSlope,
+    growth_slope: growthSlope,
+    multiple,
+    terms: [
+      { name: 'fixed multiple: median mcap/tvl of the comparables', heldout_error: baselineError, kept: false },
+      { name: 'size curve: log10(mcap) = a + b*log10(tvl), least squares', heldout_error: curveError, kept: curveKept },
+      { name: 'age correction on the curve residual', heldout_error: ageError, kept: ageKept },
+      { name: '7-day growth correction on the residual', heldout_error: growthError, kept: growthKept },
+    ],
+    bands,
+    odds_unknown_age: overall,
+    unknown_age_days: UNKNOWN_AGE_DAYS,
+    age_range_days: AGE_RANGE_DAYS,
+    growth_scale: GROWTH_SCALE,
+    growth_floor: GROWTH_FLOOR,
+    growth_cap: GROWTH_CAP,
+  };
+}
+
+/** The launch value of one protocol under `fit`, times its band's token odds. */
+export function impliedFor(p: ScoringInput, asOf: string, fit: FittedModel): ImpliedBreakdown {
+  const age = ageDays(asOf, p.listed_at);
+  const av = ageVar(age);
+  const gv = growthVar(p.change_7d);
+  const curveValue =
+    fit.comparable_count > 2
+      ? 10 ** (fit.intercept + fit.slope * Math.log10(Math.max(p.tvl_usd, 1)) + fit.age_slope * av + fit.growth_slope * gv)
+      : fit.multiple * Math.max(p.tvl_usd, 1);
+
+  const band =
+    age === null
+      ? null
+      : fit.bands.find((b) => age >= b.from_days && (b.to_days === null || age < b.to_days)) ?? null;
+  const odds = band === null ? fit.odds_unknown_age : band.odds;
+  const implied = Math.max(1, Math.round(curveValue * odds));
+  return {
+    age,
+    age_var: av,
+    growth_var: gv,
+    curve_value: curveValue,
+    band_label: band === null ? 'age unknown' : band.label,
+    odds,
+    implied,
+  };
+}
