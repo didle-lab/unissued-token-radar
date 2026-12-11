@@ -62,7 +62,7 @@ h1 { font-size: 28px; font-weight: 650; letter-spacing: -0.01em; margin-top: 8px
 
 .tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(6, 1fr);
   gap: 12px;
   margin-top: 16px;
 }

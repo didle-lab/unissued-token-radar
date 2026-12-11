@@ -195,9 +195,6 @@
       tile('Held-out miss', curve && curve.kept ? 'x' + num(curve.heldout_error, 1) : 'n/a', 'median max(pred/true, true/pred)'),
       tile('Terms kept', kept + '/' + FIT.terms.length, 'held-out test says kept or dropped'),
       tile('Farm verdicts', v.FARM + ' / ' + v.MARGINAL + ' / ' + v.SKIP, 'farm / marginal / skip'),
-      tile('Range honesty',
-        FIT.range_honesty ? Math.round(FIT.range_honesty.measured50 * 100) + '% / ' + Math.round(FIT.range_honesty.measured80 * 100) + '%' : 'n/a',
-        'walk-forward coverage of the printed 50% / 80% bands'),
       tile('Accounted', String(DATA.accounting.total), 'ranked + trading + set aside')
     );
   }
@@ -368,12 +365,12 @@
   }
 
   function exportCsv() {
-    var head = ['rank', 'slug', 'name', 'category', 'chains', 'tvl_usd', 'change_7d', 'age_days', 'token_odds', 'curve_value_usd', 'implied_value_usd', 'range_low_usd', 'range_high_usd', 'verdict'];
+    var head = ['rank', 'slug', 'name', 'category', 'chains', 'tvl_usd', 'change_7d', 'age_days', 'token_odds', 'curve_value_usd', 'implied_value_usd', 'verdict'];
     var lines = [head.join(',')];
     sorted(visible()).forEach(function (r) {
       lines.push([
         r.rank, r.slug, '"' + r.name.replace(/"/g, '""') + '"', r.category || '', '"' + (r.chains || []).join(' ') + '"',
-        r.tvl_usd, r.change_7d, r.age_days, r.token_odds, r.curve_value_usd, r.implied_value_usd, r.range_low_usd, r.range_high_usd, verdictOf(r)
+        r.tvl_usd, r.change_7d, r.age_days, r.token_odds, r.curve_value_usd, r.implied_value_usd, verdictOf(r)
       ].join(','));
     });
     var blob = new Blob([lines.join('\n')], { type: 'text/csv' });
@@ -423,10 +420,7 @@
           el('td', { class: 'num', text: ageText(r.age_days) }),
           el('td', { class: 'num', text: (r.token_odds * 100).toFixed(0) + '%' }),
           el('td', { class: 'num', text: money(r.curve_value_usd) }),
-          el('td', { class: 'num' },
-            el('span', { text: money(r.implied_value_usd) }),
-            el('span', { class: 'sub2', text: money(r.range_low_usd) + '–' + money(r.range_high_usd) })
-          ),
+          el('td', { class: 'num', text: money(r.implied_value_usd) }),
           el('td', null, el('span', { class: 'badge ' + verdictOf(r).toLowerCase(), text: verdictOf(r).toLowerCase() }))
         );
       }))
@@ -480,8 +474,7 @@
       'size curve: ' + num(FIT.intercept) + ' + ' + num(FIT.slope) + ' x ' + num(rec.logTvl, 3) + ' = ' + num(FIT.intercept + FIT.slope * rec.logTvl, 3) + ' -> 10^ = ' + money(row.curve_value_usd) + ' if it launched',
       'corrections: ' + (FIT.age_slope !== 0 ? 'age ' + num(FIT.age_slope) + ' x ' + num(ageVar(row.age_days)) : 'age term dropped') + ', ' + (FIT.growth_slope !== 0 ? '7-day growth ' + num(FIT.growth_slope) + ' x ' + num(growthVar(row.change_7d)) : 'growth term dropped') + ' (on the log residual)',
       'token odds: band "' + row.band_label + '", ' + (FIT.bands.filter(function (b) { return b.label === row.band_label; })[0] || { protocols: 0, with_token: 0 }).with_token + '/' + (FIT.bands.filter(function (b) { return b.label === row.band_label; })[0] || { protocols: 0 }).protocols + ' peers recorded a token -> ' + (row.token_odds * 100).toFixed(0) + '%',
-      'implied = round(' + money(row.curve_value_usd) + ' x ' + (row.token_odds * 100).toFixed(0) + '%) = ' + money(row.implied_value_usd) + (agrees ? ' - the page recomputes the same dollars as board.json.' : ' - the page does NOT match this row.'),
-      'range P25-P75: ' + money(row.range_low_usd) + ' - ' + money(row.range_high_usd) + ', the leave-one-out residuals of the fitted model' + (FIT.range_honesty ? ' (walk-forward coverage: ' + Math.round(FIT.range_honesty.measured50 * 100) + '% inside the printed 50% band, ' + Math.round(FIT.range_honesty.measured80 * 100) + '% inside the 80%)' : '')
+      'implied = round(' + money(row.curve_value_usd) + ' x ' + (row.token_odds * 100).toFixed(0) + '%) = ' + money(row.implied_value_usd) + (agrees ? ' - the page recomputes the same dollars as board.json.' : ' - the page does NOT match this row.')
     ];
     var near = nearest(row);
     return el('div', { class: 'detail' },

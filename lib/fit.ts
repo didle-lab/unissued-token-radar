@@ -56,22 +56,6 @@ export interface OddsCalibration {
   base_brier: number;
 }
 
-/** Log10 edges of the value band, from the leave-one-out residuals of the kept model. */
-export interface ValueRange {
-  q10: number;
-  q25: number;
-  q75: number;
-  q90: number;
-}
-
-/** Walk-forward coverage of the printed bands: fit on half the comparables, test on the other. */
-export interface RangeHonesty {
-  train: number;
-  test: number;
-  measured50: number;
-  measured80: number;
-}
-
 /** The estimated model. The dashboard shows it; impliedFor() applies it. */
 export interface FittedModel {
   comparable_count: number;
@@ -84,8 +68,6 @@ export interface FittedModel {
   bands: OddsBand[];
   odds: OddsModel;
   calibration: OddsCalibration;
-  value_range: ValueRange;
-  range_honesty: RangeHonesty | null;
   odds_unknown_age: number;
   unknown_age_days: number;
   age_range_days: number;
@@ -120,8 +102,6 @@ export interface ImpliedBreakdown {
   band_label: string;
   odds: number;
   implied: number;
-  range_low: number;
-  range_high: number;
 }
 
 /** Days of age the model assumes when the snapshot has no listed_at. */
@@ -237,65 +217,6 @@ function holdoutError(rows: Comparable[], vars: Array<(c: Comparable) => number>
     errs.push(Math.max(pred / held.mcap_usd, held.mcap_usd / pred));
   }
   return median(errs);
-}
-
-/** Per-comparable log10 leave-one-out residuals of the model [curve, vars...]. */
-function holdoutLogResiduals(rows: Comparable[], vars: Array<(c: Comparable) => number>): number[] {
-  const resid: number[] = [];
-  for (let i = 0; i < rows.length; i++) {
-    const held = rows[i]!;
-    const others = rows.filter((_, j) => j !== i);
-    const line = fitLine(others);
-    const slopes = fitCorrections(others, line, vars);
-    let logPred = logCurve(line, held.tvl_usd);
-    for (let k = 0; k < vars.length; k++) logPred += slopes[k]! * vars[k]!(held);
-    resid.push(logPred - Math.log10(held.mcap_usd));
-  }
-  return resid;
-}
-
-/** The q-quantile of xs, linear interpolation between order statistics. */
-function quantile(xs: number[], q: number): number {
-  const sorted = [...xs].sort((a, b) => a - b);
-  const pos = (sorted.length - 1) * q;
-  const lo = Math.floor(pos);
-  const hi = Math.ceil(pos);
-  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (pos - lo);
-}
-
-/**
- * Walk-forward honesty of the printed bands: fit the model on the first half of the comparables,
- * take the band edges from the training half's own leave-one-out residuals, and count how often
- * the second half's walk-forward predictions land inside them.
- */
-function rangeHonesty(rows: Comparable[], vars: Array<(c: Comparable) => number>): RangeHonesty {
-  const half = rows.length >> 1;
-  const train = rows.slice(0, half);
-  const test = rows.slice(half);
-  const trainRes = holdoutLogResiduals(train, vars);
-  const edges = {
-    q10: quantile(trainRes, 0.1),
-    q25: quantile(trainRes, 0.25),
-    q75: quantile(trainRes, 0.75),
-    q90: quantile(trainRes, 0.9),
-  };
-  const line = fitLine(train);
-  const slopes = fitCorrections(train, line, vars);
-  let in50 = 0;
-  let in80 = 0;
-  for (const c of test) {
-    let logPred = logCurve(line, c.tvl_usd);
-    for (let k = 0; k < vars.length; k++) logPred += slopes[k]! * vars[k]!(c);
-    const r = logPred - Math.log10(c.mcap_usd);
-    if (r >= edges.q25 && r <= edges.q75) in50++;
-    if (r >= edges.q10 && r <= edges.q90) in80++;
-  }
-  return {
-    train: train.length,
-    test: test.length,
-    measured50: test.length > 0 ? in50 / test.length : 0,
-    measured80: test.length > 0 ? in80 / test.length : 0,
-  };
 }
 
 /** The snapshot's comparables: priced, with TVL, in a category the house rule ranks. */
@@ -516,15 +437,6 @@ export function fitModel(snapshot: { protocols: SnapshotProtocol[]; as_of: strin
   const ageSlope = ageKept ? slopes[0]! : 0;
   const growthSlope = growthKept ? (ageKept ? slopes[1]! : slopes[0]!) : 0;
 
-  const resid = holdoutLogResiduals(rows, vars);
-  const value_range: ValueRange = {
-    q10: quantile(resid, 0.1),
-    q25: quantile(resid, 0.25),
-    q75: quantile(resid, 0.75),
-    q90: quantile(resid, 0.9),
-  };
-  const range_honesty = rows.length >= 8 ? rangeHonesty(rows, vars) : null;
-
   return {
     comparable_count: rows.length,
     intercept: line.intercept,
@@ -541,8 +453,6 @@ export function fitModel(snapshot: { protocols: SnapshotProtocol[]; as_of: strin
     bands: odds.bands,
     odds: odds.odds,
     calibration: odds.calibration,
-    value_range,
-    range_honesty,
     odds_unknown_age: odds.overall,
     unknown_age_days: UNKNOWN_AGE_DAYS,
     age_range_days: AGE_RANGE_DAYS,
@@ -581,7 +491,5 @@ export function impliedFor(p: ScoringInput, asOf: string, fit: FittedModel): Imp
     band_label: band === null ? 'age unknown' : band.label,
     odds,
     implied,
-    range_low: Math.max(1, Math.round(implied * 10 ** fit.value_range.q25)),
-    range_high: Math.max(1, Math.round(implied * 10 ** fit.value_range.q75)),
   };
 }
