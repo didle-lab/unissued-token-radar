@@ -281,6 +281,7 @@
     return el('div', { class: 'panel' },
       el('h2', { text: 'Odds calibration - printed share vs realised share' }),
       el('p', { class: 'sub', text: 'The listed peers sorted by the odds their band prints, cut into ten equal-count deciles. Each row shows the share the model printed against the share that actually recorded a token: if the bands are honest, predicted and realised move together.' }),
+      el('p', { class: 'sub', text: 'Scored on the same peers: Brier ' + num(FIT.odds_quality.brier, 3) + ' against a ' + num(FIT.odds_quality.base_rate * (1 - FIT.odds_quality.base_rate), 3) + ' base-rate baseline (base rate ' + num(FIT.odds_quality.base_rate, 3) + '), AUC ' + num(FIT.odds_quality.auc, 3) + ', and a walk-forward Brier of ' + num(FIT.odds_quality.walkforward_brier, 3) + ' - the bands fitted on the first half of the peers, scored on the second half, beat the baseline out of sample. Evidence only: no prediction changes.' }),
       el('table', null,
         el('thead', null, el('tr', null,
           el('th', { class: 'num', text: 'Decile' }),

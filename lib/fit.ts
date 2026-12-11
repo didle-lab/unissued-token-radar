@@ -36,6 +36,14 @@ export interface OddsCalibrationRow {
   n: number;
 }
 
+/** Quality of the printed band odds over the listed peers. Evidence only: changes no prediction. */
+export interface OddsQuality {
+  brier: number;
+  auc: number;
+  base_rate: number;
+  walkforward_brier: number;
+}
+
 /** One age band's token share, counted over the snapshot's protocols. */
 export interface OddsBand {
   label: string;
@@ -56,6 +64,7 @@ export interface FittedModel {
   multiple: number;
   terms: FitTerm[];
   calibration: OddsCalibrationRow[];
+  odds_quality: OddsQuality;
   bands: OddsBand[];
   odds_unknown_age: number;
   unknown_age_days: number;
@@ -228,6 +237,33 @@ function walkForwardError(rows: Comparable[], vars: Array<(c: Comparable) => num
   return median(errs);
 }
 
+/** One listed peer with a known age: the odds its band prints, the band's index, and the token flag. */
+interface OddsPeer {
+  pred: number;
+  at: number;
+  slug: string;
+  has: boolean;
+}
+
+/**
+ * The listed peers with a known age and the odds their band prints, built once. The deciles and
+ * the quality numbers below both read it, so they can never disagree about who is in the set.
+ */
+function oddsPeerRows(
+  snapshot: { protocols: SnapshotProtocol[]; as_of: string },
+  bands: OddsBand[],
+  overall: number,
+): OddsPeer[] {
+  const rows: OddsPeer[] = [];
+  for (const p of snapshot.protocols) {
+    const age = ageDays(snapshot.as_of, p.listed_at);
+    if (age === null) continue;
+    const at = bands.findIndex((b) => age >= b.from_days && (b.to_days === null || age < b.to_days));
+    rows.push({ pred: at < 0 ? overall : bands[at]!.odds, at, slug: p.slug, has: recordsToken(p) });
+  }
+  return rows;
+}
+
 /**
  * Calibration of the printed band odds over the listed peers: sort them by the odds their band
  * prints, cut into ten equal-count deciles, and report each decile's predicted share against
@@ -238,13 +274,7 @@ function oddsCalibration(
   bands: OddsBand[],
   overall: number,
 ): OddsCalibrationRow[] {
-  const rows: Array<{ pred: number; slug: string; has: boolean }> = [];
-  for (const p of snapshot.protocols) {
-    const age = ageDays(snapshot.as_of, p.listed_at);
-    if (age === null) continue;
-    const band = bands.find((b) => age >= b.from_days && (b.to_days === null || age < b.to_days));
-    rows.push({ pred: band === undefined ? overall : band.odds, slug: p.slug, has: recordsToken(p) });
-  }
+  const rows = oddsPeerRows(snapshot, bands, overall);
   rows.sort((a, b) => (a.pred - b.pred) || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   const out: OddsCalibrationRow[] = [];
   const per = Math.ceil(rows.length / 10);
@@ -258,6 +288,60 @@ function oddsCalibration(
     });
   }
   return out;
+}
+
+/**
+ * Quality of the printed band odds over the same peers: the Brier score against the base-rate
+ * baseline, the AUC of the printed odds over the token/no-token outcome with exact ties scored
+ * a half, and a walk-forward Brier that fits the bands on the first half of the peers in slug
+ * order and scores the second half on what those fitted bands say. Evidence only — it changes
+ * no prediction.
+ */
+function oddsQuality(
+  snapshot: { protocols: SnapshotProtocol[]; as_of: string },
+  bands: OddsBand[],
+  overall: number,
+): OddsQuality {
+  const rows = oddsPeerRows(snapshot, bands, overall);
+  const n = rows.length;
+  const pos = rows.filter((r) => r.has).length;
+  const base = n > 0 ? pos / n : 0;
+  const brier = n > 0 ? rows.reduce((s, r) => s + (r.pred - (r.has ? 1 : 0)) ** 2, 0) / n : 0;
+
+  let auc = 0;
+  if (pos > 0 && pos < n) {
+    const sorted = [...rows].sort((a, b) => a.pred - b.pred);
+    let negBelow = 0;
+    let i = 0;
+    while (i < sorted.length) {
+      let j = i;
+      while (j < sorted.length && sorted[j]!.pred === sorted[i]!.pred) j++;
+      const posAt = sorted.slice(i, j).filter((r) => r.has).length;
+      const negAt = j - i - posAt;
+      auc += posAt * (negBelow + 0.5 * negAt);
+      negBelow += negAt;
+      i = j;
+    }
+    auc /= pos * (n - pos);
+  }
+
+  let walkforward = 0;
+  const bySlug = [...rows].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  const half = bySlug.length >> 1;
+  const train = bySlug.slice(0, half);
+  const test = bySlug.slice(half);
+  if (train.length > 0 && test.length > 0) {
+    const trainOverall = train.filter((r) => r.has).length / train.length;
+    const fitted = bands.map((_b, k) => {
+      const g = train.filter((r) => r.at === k);
+      return g.length > 0 ? g.filter((r) => r.has).length / g.length : trainOverall;
+    });
+    walkforward =
+      test.reduce((s, r) => s + ((r.at >= 0 ? fitted[r.at]! : trainOverall) - (r.has ? 1 : 0)) ** 2, 0) /
+      test.length;
+  }
+
+  return { brier, auc, base_rate: base, walkforward_brier: walkforward };
 }
 
 /** The snapshot's comparables: priced, with TVL, in a category the house rule ranks. */
@@ -371,6 +455,7 @@ export function fitModel(snapshot: { protocols: SnapshotProtocol[]; as_of: strin
       { name: '7-day growth correction on the residual', heldout_error: growthError, walkforward_error: wfGrowth, kept: growthKept },
     ],
     calibration: oddsCalibration(snapshot, bands, overall),
+    odds_quality: oddsQuality(snapshot, bands, overall),
     bands,
     odds_unknown_age: overall,
     unknown_age_days: UNKNOWN_AGE_DAYS,
