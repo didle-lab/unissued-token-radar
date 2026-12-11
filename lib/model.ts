@@ -88,6 +88,8 @@ export interface BoardRow {
   tvl_rank: number;
   age_days: number | null;
   implied_value_usd: number;
+  range_low_usd: number;
+  range_high_usd: number;
   model: {
     age_days: number | null;
     growth_pct: number;
@@ -112,6 +114,8 @@ export interface RadarRow {
   age_days: number | null;
   on_watchlist: boolean;
   implied_value_usd: number;
+  range_low_usd: number;
+  range_high_usd: number;
   growth_pct: number;
   curve_value_usd: number;
   token_odds: number;
@@ -251,6 +255,8 @@ export function buildBoard(snapshot: Snapshot, fit: FittedModel = fitModel(snaps
     tvl_rank: tvlRank.get(s.p.slug) ?? i + 1,
     age_days: s.b.age,
     implied_value_usd: s.b.implied,
+    range_low_usd: s.b.range_low,
+    range_high_usd: s.b.range_high,
     model: {
       age_days: s.b.age,
       growth_pct: round4(s.p.change_7d ?? 0),
@@ -277,6 +283,8 @@ export function radarRow(row: BoardRow): RadarRow {
     age_days: row.age_days,
     on_watchlist: row.on_watchlist,
     implied_value_usd: row.implied_value_usd,
+    range_low_usd: row.range_low_usd,
+    range_high_usd: row.range_high_usd,
     growth_pct: row.model.growth_pct,
     curve_value_usd: row.model.curve_value_usd,
     token_odds: row.model.token_odds,
