@@ -13,6 +13,7 @@
 
 import { fitModel, impliedFor } from './fit.ts';
 import type { FittedModel } from './fit.ts';
+import { buildFarmPlan } from './farm.ts';
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -191,144 +192,6 @@ export function isRankable(p: SnapshotProtocol): boolean {
   return true;
 }
 
-/** A step as one string, inside the gate's 20..600 characters. */
-export function stepText(step: FarmStep): string {
-  let s = `${step.text} Cost: ${step.cost}. Time: ${step.time}.`;
-  if (s.length > 600) s = `${s.slice(0, 596)}...`;
-  if (s.length < 20) s = `${s} Hold the position and re-read this row.`;
-  return s;
-}
-
-/** Dollars, with cents only under $1. */
-function money(n: number): string {
-  if (n < 1) return `$${n.toFixed(2)}`;
-  return `$${Math.round(n)}`;
-}
-
-/** What one transaction costs on the protocol's first chain. */
-function gasFor(chain: string): { setup: number; week: number; unit: string } {
-  const c = chain.toLowerCase();
-  if (c === 'ethereum') return { setup: 14, week: 3.5, unit: 'Ethereum gas' };
-  if (c === 'bitcoin') return { setup: 6, week: 2, unit: 'Bitcoin fees' };
-  if (c === 'solana') return { setup: 0.2, week: 0.05, unit: 'Solana fees' };
-  if (c === 'tron') return { setup: 1.5, week: 0.4, unit: 'TRON energy' };
-  if (c.includes('l2') || c === 'base' || c === 'arbitrum' || c === 'optimism' || c === 'scroll' || c === 'linea' || c === 'blast' || c === 'mantle' || c === 'zksync era' || c === 'polygon') {
-    return { setup: 0.35, week: 0.1, unit: 'L2 gas' };
-  }
-  return { setup: 0.8, week: 0.25, unit: 'network fees' };
-}
-
-/** Position size, from TVL alone. A larger pool gets a larger test, still a small ticket. */
-function capitalFor(tvl: number): number {
-  if (tvl >= 1_000_000_000) return 400;
-  if (tvl >= 250_000_000) return 200;
-  if (tvl >= 50_000_000) return 100;
-  if (tvl >= 15_000_000) return 50;
-  return 25;
-}
-
-/** How long to leave it. Newer protocols need a longer window before a second snapshot. */
-function holdDaysFor(age: number | null): number {
-  if (age === null) return 21;
-  if (age < 90) return 45;
-  if (age < 365) return 30;
-  return 14;
-}
-
-/** The position to open, and the action to repeat, from the category only. */
-function actionsFor(p: SnapshotProtocol, capital: number, chain: string): { open: string; weekly: string } {
-  const c = (p.category ?? '').toLowerCase();
-  const ticket = money(capital);
-  const name = p.name;
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) {
-    return {
-      open: `Supply ${ticket} of USDC to ${name} on ${chain}.`,
-      weekly: `Borrow about a fifth of that deposit once, then repay it, so the account is not only a supply.`,
-    };
-  }
-  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged')) {
-    return {
-      open: `Add ${ticket} of liquidity to the deepest pool ${name} lists on ${chain}.`,
-      weekly: `Swap once in that pool for a few dollars, so the liquidity is not a silent deposit.`,
-    };
-  }
-  if (c.includes('prediction')) {
-    return {
-      open: `Fund ${name} with ${ticket} on ${chain} and buy one outcome.`,
-      weekly: `Settle that outcome or buy one more. Do not add a second market on day one.`,
-    };
-  }
-  if (c.includes('rwa')) {
-    return {
-      open: `Mint ${ticket} of the yield asset ${name} offers on ${chain} and keep the receipt in the farm wallet.`,
-      weekly: `Check the receipt balance against the amount you minted. Do not bridge the receipt out.`,
-    };
-  }
-  if (c.includes('perpetual') || c.includes('derivative')) {
-    return {
-      open: `Deposit ${ticket} of USDC as margin on ${name} and open one hedge smaller than the margin.`,
-      weekly: `Close that hedge or roll it once. Leave the rest of the margin untouched.`,
-    };
-  }
-  if (c.includes('curator') || c.includes('allocator') || c.includes('vault')) {
-    return {
-      open: `Deposit ${ticket} into the largest vault ${name} runs on ${chain} and keep the share token.`,
-      weekly: `Confirm the shares are still in the farm wallet. Do not move them into another protocol.`,
-    };
-  }
-  if (c.includes('insurance')) {
-    return {
-      open: `Buy ${ticket} of cover from ${name} on ${chain}.`,
-      weekly: `Confirm the cover has not expired. Renew only inside ${name}'s own app.`,
-    };
-  }
-  return {
-    open: `Deposit ${ticket} into ${name} on ${chain} and keep the receipt in the farm wallet.`,
-    weekly: `Do one in-app action: a vote, a claim of zero, or a second deposit of a few dollars.`,
-  };
-}
-
-/** Six steps. Cost and time change with the chain, the TVL, the age, and the category. */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
-  const chain = p.chains.length > 0 ? p.chains[0]! : 'its main chain';
-  const gas = gasFor(chain);
-  const capital = capitalFor(p.tvl_usd);
-  const hold = holdDaysFor(age);
-  const { open, weekly } = actionsFor(p, capital, chain);
-  return [
-    {
-      text: `Create a fresh wallet on ${chain} and send only the farm size to it. Keep the seed phrase offline.`,
-      cost: `${money(gas.setup)} of ${gas.unit} to fund the wallet`,
-      time: '10 minutes',
-    },
-    {
-      text: open,
-      cost: `${money(capital)} of capital and about ${money(gas.setup)} of ${gas.unit}`,
-      time: '20 minutes',
-    },
-    {
-      text: weekly,
-      cost: `about ${money(gas.week)} of ${gas.unit} for that action`,
-      time: `10 minutes, once during the ${hold}-day hold`,
-    },
-    {
-      text: `Leave the position open for ${hold} days. Closing it the same day never shows up on a later read of this board.`,
-      cost: `${money(capital)} stays in the position`,
-      time: `${hold} days`,
-    },
-    {
-      text: `Read rewards only inside ${p.name}'s own app. If a page asks for a fee or for the seed phrase, stop and do not sign.`,
-      cost: 'nothing to read the page',
-      time: '10 minutes, on the day you exit',
-    },
-    {
-      text: `Withdraw back to the farm wallet and write three dates in a log: opened, the weekly action, and closed.`,
-      cost: `about ${money(gas.setup)} of ${gas.unit} to unwind`,
-      time: '15 minutes',
-    },
-  ];
-}
-
 /** The live-token protocols, by market cap. They are not scored. */
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
@@ -394,7 +257,7 @@ export function buildBoard(snapshot: Snapshot, fit: FittedModel = fitModel(snaps
       token_odds: round4(s.b.odds),
       band_label: s.b.band_label,
     },
-    farm_steps: farmSteps(s.p, s.b.age).map(stepText),
+    farm_steps: buildFarmPlan(s.p, s.b.age, s.b.implied).steps,
   }));
 }
 
