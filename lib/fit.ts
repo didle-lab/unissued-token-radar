@@ -25,7 +25,15 @@ import type { SnapshotProtocol } from './model.ts';
 export interface FitTerm {
   name: string;
   heldout_error: number;
+  walkforward_error: number;
   kept: boolean;
+}
+
+/** One decile of the listed peers: the odds the model printed vs the share that recorded a token. */
+export interface OddsCalibrationRow {
+  pred: number;
+  realised: number;
+  n: number;
 }
 
 /** One age band's token share, counted over the snapshot's protocols. */
@@ -47,6 +55,7 @@ export interface FittedModel {
   growth_slope: number;
   multiple: number;
   terms: FitTerm[];
+  calibration: OddsCalibrationRow[];
   bands: OddsBand[];
   odds_unknown_age: number;
   unknown_age_days: number;
@@ -197,6 +206,60 @@ function holdoutError(rows: Comparable[], vars: Array<(c: Comparable) => number>
   return median(errs);
 }
 
+/**
+ * Walk-forward median error of the model [curve, vars...]: fit the line and the correction
+ * slopes on the first half of the comparables (slug order), then score the second half the
+ * same way the leave-one-out does. A term that survives both tests is kept by two windows.
+ */
+function walkForwardError(rows: Comparable[], vars: Array<(c: Comparable) => number>): number {
+  const half = rows.length >> 1;
+  const train = rows.slice(0, half);
+  const test = rows.slice(half);
+  if (train.length < 3 || test.length === 0) return Infinity;
+  const line = fitLine(train);
+  const slopes = fitCorrections(train, line, vars);
+  const errs: number[] = [];
+  for (const c of test) {
+    let logPred = logCurve(line, c.tvl_usd);
+    for (let k = 0; k < vars.length; k++) logPred += slopes[k]! * vars[k]!(c);
+    const pred = 10 ** logPred;
+    errs.push(Math.max(pred / c.mcap_usd, c.mcap_usd / pred));
+  }
+  return median(errs);
+}
+
+/**
+ * Calibration of the printed band odds over the listed peers: sort them by the odds their band
+ * prints, cut into ten equal-count deciles, and report each decile's predicted share against
+ * the share that actually recorded a token. Evidence only — it changes no prediction.
+ */
+function oddsCalibration(
+  snapshot: { protocols: SnapshotProtocol[]; as_of: string },
+  bands: OddsBand[],
+  overall: number,
+): OddsCalibrationRow[] {
+  const rows: Array<{ pred: number; slug: string; has: boolean }> = [];
+  for (const p of snapshot.protocols) {
+    const age = ageDays(snapshot.as_of, p.listed_at);
+    if (age === null) continue;
+    const band = bands.find((b) => age >= b.from_days && (b.to_days === null || age < b.to_days));
+    rows.push({ pred: band === undefined ? overall : band.odds, slug: p.slug, has: recordsToken(p) });
+  }
+  rows.sort((a, b) => (a.pred - b.pred) || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  const out: OddsCalibrationRow[] = [];
+  const per = Math.ceil(rows.length / 10);
+  for (let start = 0; start < rows.length; start += per) {
+    const group = rows.slice(start, start + per);
+    if (group.length === 0) break;
+    out.push({
+      pred: mean(group.map((g) => g.pred)),
+      realised: group.filter((g) => g.has).length / group.length,
+      n: group.length,
+    });
+  }
+  return out;
+}
+
 /** The snapshot's comparables: priced, with TVL, in a category the house rule ranks. */
 export function comparablesOf(snapshot: { protocols: SnapshotProtocol[]; as_of: string }): Comparable[] {
   return snapshot.protocols
@@ -285,6 +348,15 @@ export function fitModel(snapshot: { protocols: SnapshotProtocol[]; as_of: strin
   const ageSlope = ageKept ? slopes[0]! : 0;
   const growthSlope = growthKept ? (ageKept ? slopes[1]! : slopes[0]!) : 0;
 
+  const wfTest = rows.slice(rows.length >> 1);
+  const wfMultiple =
+    wfTest.length > 0
+      ? median(wfTest.map((r) => Math.max((multiple * r.tvl_usd) / r.mcap_usd, r.mcap_usd / (multiple * r.tvl_usd))))
+      : Infinity;
+  const wfCurve = rows.length > 2 ? walkForwardError(rows, []) : Infinity;
+  const wfAge = rows.length > 3 ? walkForwardError(rows, [ageVarOf]) : Infinity;
+  const wfGrowth = rows.length > 3 ? walkForwardError(rows, [...afterAge, growthVarOf]) : Infinity;
+
   return {
     comparable_count: rows.length,
     intercept: line.intercept,
@@ -293,11 +365,12 @@ export function fitModel(snapshot: { protocols: SnapshotProtocol[]; as_of: strin
     growth_slope: growthSlope,
     multiple,
     terms: [
-      { name: 'fixed multiple: median mcap/tvl of the comparables', heldout_error: baselineError, kept: false },
-      { name: 'size curve: log10(mcap) = a + b*log10(tvl), least squares', heldout_error: curveError, kept: curveKept },
-      { name: 'age correction on the curve residual', heldout_error: ageError, kept: ageKept },
-      { name: '7-day growth correction on the residual', heldout_error: growthError, kept: growthKept },
+      { name: 'fixed multiple: median mcap/tvl of the comparables', heldout_error: baselineError, walkforward_error: wfMultiple, kept: false },
+      { name: 'size curve: log10(mcap) = a + b*log10(tvl), least squares', heldout_error: curveError, walkforward_error: wfCurve, kept: curveKept },
+      { name: 'age correction on the curve residual', heldout_error: ageError, walkforward_error: wfAge, kept: ageKept },
+      { name: '7-day growth correction on the residual', heldout_error: growthError, walkforward_error: wfGrowth, kept: growthKept },
     ],
+    calibration: oddsCalibration(snapshot, bands, overall),
     bands,
     odds_unknown_age: overall,
     unknown_age_days: UNKNOWN_AGE_DAYS,

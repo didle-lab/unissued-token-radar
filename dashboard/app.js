@@ -232,11 +232,12 @@
   function termsTable() {
     return el('div', { class: 'panel' },
       el('h2', { text: 'Value model - terms tested in order' }),
-      el('p', { class: 'sub', text: 'Each term is fitted on the comparables and scored by a leave-one-out held-out test: refit without the row, predict it, error = max(pred/true, true/pred), median over rows. A term stays only if it lowers the error.' }),
+      el('p', { class: 'sub', text: 'Each term is fitted on the comparables and scored by a leave-one-out held-out test: refit without the row, predict it, error = max(pred/true, true/pred), median over rows. A term stays only if it lowers the error. The walk-forward column repeats the test on a split the fit never sees: first half of the comparables to fit, second half to score.' }),
       el('table', null,
         el('thead', null, el('tr', null,
           el('th', { text: 'Term' }),
           el('th', { class: 'num', text: 'Held-out miss' }),
+          el('th', { class: 'num', text: 'Walk-forward miss' }),
           el('th', { text: 'Verdict' })
         )),
         el('tbody', null, FIT.terms.map(function (t) {
@@ -245,6 +246,7 @@
           return el('tr', null,
             el('td', { text: t.name }),
             el('td', { class: 'num', text: 'x' + num(t.heldout_error, 2) }),
+            el('td', { class: 'num', text: 'x' + num(t.walkforward_error, 2) }),
             el('td', null, el('span', { class: 'badge ' + cls, text: label }))
           );
         }))
@@ -269,6 +271,29 @@
             el('td', { class: 'num', text: String(b.protocols) }),
             el('td', { class: 'num', text: String(b.with_token) }),
             el('td', { class: 'num', text: (b.odds * 100).toFixed(0) + '%' })
+          );
+        }))
+      )
+    );
+  }
+
+  function calibrationTable() {
+    return el('div', { class: 'panel' },
+      el('h2', { text: 'Odds calibration - printed share vs realised share' }),
+      el('p', { class: 'sub', text: 'The listed peers sorted by the odds their band prints, cut into ten equal-count deciles. Each row shows the share the model printed against the share that actually recorded a token: if the bands are honest, predicted and realised move together.' }),
+      el('table', null,
+        el('thead', null, el('tr', null,
+          el('th', { class: 'num', text: 'Decile' }),
+          el('th', { class: 'num', text: 'Printed' }),
+          el('th', { class: 'num', text: 'Realised' }),
+          el('th', { class: 'num', text: 'Peers' })
+        )),
+        el('tbody', null, FIT.calibration.map(function (c, i) {
+          return el('tr', null,
+            el('td', { class: 'num', text: String(i + 1) }),
+            el('td', { class: 'num', text: (c.pred * 100).toFixed(0) + '%' }),
+            el('td', { class: 'num', text: (c.realised * 100).toFixed(0) + '%' }),
+            el('td', { class: 'num', text: String(c.n) })
           );
         }))
       )
@@ -533,7 +558,7 @@
     wrap.appendChild(tiles());
     wrap.appendChild(accountingLine());
     wrap.appendChild(checkStrip());
-    wrap.appendChild(el('div', { class: 'evidence' }, termsTable(), bandsTable()));
+    wrap.appendChild(el('div', { class: 'evidence' }, termsTable(), bandsTable(), calibrationTable()));
     wrap.appendChild(controls(list.length));
     if (state.tab === 'live') wrap.appendChild(liveTable());
     else if (selected) wrap.appendChild(detail(selected));
