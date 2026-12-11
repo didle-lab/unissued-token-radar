@@ -271,8 +271,7 @@
             el('td', { class: 'num', text: (b.odds * 100).toFixed(0) + '%' })
           );
         }))
-      ),
-      el('p', { class: 'sub', text: 'Held-out calibration over the ' + FIT.calibration.peers + ' listed peers: each band odds was tested against the other peers of its band. AUC ' + num(FIT.calibration.auc, 2) + ', Brier ' + num(FIT.calibration.brier, 3) + ' — always guessing the base rate would score Brier ' + num(FIT.calibration.base_brier, 3) + ' and AUC 0.50.' })
+      )
     );
   }
 
