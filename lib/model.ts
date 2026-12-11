@@ -11,7 +11,7 @@
 //
 // Protocols whose token already trades are not ranked. They are listed apart.
 
-import { fitModel, impliedFor } from './fit.ts';
+import { comparablesOf, fitModel, impliedFor } from './fit.ts';
 import type { FittedModel } from './fit.ts';
 import { buildFarmPlan } from './farm.ts';
 
@@ -153,6 +153,7 @@ export interface RadarData {
   live_size: number;
   rows: RadarRow[];
   live: LiveRow[];
+  comparables: ComparableRow[];
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -284,6 +285,14 @@ export function radarRow(row: BoardRow): RadarRow {
   };
 }
 
+/** A priced comparable, reduced to what the row detail shows next to the protocol. */
+export interface ComparableRow {
+  name: string;
+  tvl_usd: number;
+  mcap_usd: number;
+  age_days: number | null;
+}
+
 /** Where every protocol of the snapshot ended up: ranked, already trading, or excluded, and why. */
 function accountingOf(snapshot: Snapshot, board: BoardRow[]): Accounting {
   const ranked = new Set(board.map((r) => r.slug));
@@ -324,6 +333,12 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     live_size: live.length,
     rows: board.map(radarRow),
     live,
+    comparables: comparablesOf(snapshot).map((c) => ({
+      name: c.name,
+      tvl_usd: c.tvl_usd,
+      mcap_usd: c.mcap_usd,
+      age_days: c.age_days,
+    })),
   };
   return { board, radar };
 }
