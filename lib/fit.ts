@@ -12,9 +12,10 @@
 //                the row, predict it, error = max(pred/true, true/pred), median over rows —
 //                beats the model without it. The fixed multiple (median mcap/tvl) is the
 //                baseline the curve must beat.
-//   token odds   among protocols with a listed_at, the share that record a token, per age
-//                band. A pre-token protocol's implied value is its launch value times the
-//                odds of its band; an unknown age takes the overall share.
+//   token odds   among protocols with a listed_at, the share that record a token. Two age
+//                models compete leave-one-out: the coarse bands, and a logistic on log10(age).
+//                The logistic is kept only if its held-out Brier is lower; an unknown age
+//                takes the overall share either way.
 //
 // Everything is ordinary arithmetic on the snapshot, so two runs write the same bytes.
 
@@ -38,6 +39,23 @@ export interface OddsBand {
   odds: number;
 }
 
+/** Which age-odds model the holdout test kept, with the logistic coefficients when kept. */
+export interface OddsModel {
+  kind: 'bands' | 'age-logistic';
+  b0: number;
+  b1: number;
+  floor_days: number;
+}
+
+/** Leave-one-out calibration of the kept odds model over the listed peers. */
+export interface OddsCalibration {
+  peers: number;
+  positives: number;
+  auc: number;
+  brier: number;
+  base_brier: number;
+}
+
 /** The estimated model. The dashboard shows it; impliedFor() applies it. */
 export interface FittedModel {
   comparable_count: number;
@@ -48,6 +66,8 @@ export interface FittedModel {
   multiple: number;
   terms: FitTerm[];
   bands: OddsBand[];
+  odds: OddsModel;
+  calibration: OddsCalibration;
   odds_unknown_age: number;
   unknown_age_days: number;
   age_range_days: number;
@@ -93,6 +113,8 @@ export const GROWTH_SCALE = 28;
 /** Weekly change is clamped to this many per cent before the squash. */
 export const GROWTH_FLOOR = -50;
 export const GROWTH_CAP = 80;
+/** Age floor of the logistic odds coordinate: a same-day listing is not a log of zero. */
+export const ODDS_FLOOR_DAYS = 7;
 
 const BANDS: Array<{ label: string; from: number; to: number | null }> = [
   { label: 'under 1 year', from: 0, to: 365 },
@@ -250,13 +272,143 @@ function oddsBands(snapshot: { protocols: SnapshotProtocol[]; as_of: string }): 
   return { bands, overall: listed > 0 ? listedToken / listed : 0 };
 }
 
+/** One logistic regression p(y=1) = sigmoid(b0 + b1*x), fitted by Newton steps (IRLS). */
+function logitFit(xs: number[], ys: number[]): { b0: number; b1: number } {
+  const n = xs.length;
+  let pos = 0;
+  for (const y of ys) pos += y;
+  let b0 = Math.log((pos + 0.5) / (n - pos + 0.5));
+  let b1 = 0;
+  for (let it = 0; it < 30; it++) {
+    let g0 = 1e-6 * b0;
+    let g1 = 1e-6 * b1;
+    let h00 = 1e-6;
+    let h01 = 0;
+    let h11 = 1e-6;
+    for (let i = 0; i < n; i++) {
+      const p = 1 / (1 + Math.exp(-(b0 + b1 * xs[i]!)));
+      const w = Math.max(p * (1 - p), 1e-9);
+      const r = ys[i]! - p;
+      g0 += r;
+      g1 += r * xs[i]!;
+      h00 += w;
+      h01 += w * xs[i]!;
+      h11 += w * xs[i]! * xs[i]!;
+    }
+    const det = h00 * h11 - h01 * h01;
+    if (Math.abs(det) < 1e-12) break;
+    const db0 = (h11 * g0 - h01 * g1) / det;
+    const db1 = (h00 * g1 - h01 * g0) / det;
+    b0 += db0;
+    b1 += db1;
+    if (Math.abs(db0) < 1e-10 && Math.abs(db1) < 1e-10) break;
+  }
+  return { b0, b1 };
+}
+
+/** Tie-aware rank area under the ROC curve of `scores` against 0/1 labels. */
+function rankAuc(scores: number[], ys: number[]): number {
+  const n = scores.length;
+  const order = scores.map((s, i) => ({ s, i })).sort((a, b) => a.s - b.s);
+  let rankSumPos = 0;
+  let i = 0;
+  while (i < n) {
+    let j = i;
+    while (j + 1 < n && order[j + 1]!.s === order[i]!.s) j++;
+    const avgRank = (i + 1 + j + 1) / 2;
+    for (let k = i; k <= j; k++) if (ys[order[k]!.i]! === 1) rankSumPos += avgRank;
+    i = j + 1;
+  }
+  const nPos = ys.reduce((a, b) => a + b, 0);
+  const nNeg = n - nPos;
+  return nPos > 0 && nNeg > 0 ? (rankSumPos - (nPos * (nPos + 1)) / 2) / (nPos * nNeg) : 0.5;
+}
+
+/**
+ * The odds evidence: the band table, and a leave-one-out test between two age-odds models over
+ * the listed peers — the coarse bands, and a logistic on log10(age). Every held-out prediction
+ * comes from the other peers only. The logistic is kept only if its mean squared error is
+ * lower; the calibration block reports the kept model's held-out AUC and Brier, with the base
+ * rate as the number to read them against. Deterministic arithmetic on the snapshot.
+ */
+function oddsEvidence(snapshot: { protocols: SnapshotProtocol[]; as_of: string }): {
+  bands: OddsBand[];
+  overall: number;
+  odds: OddsModel;
+  calibration: OddsCalibration;
+} {
+  const { bands, overall } = oddsBands(snapshot);
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const bandOf: number[] = [];
+  for (const p of snapshot.protocols) {
+    const age = ageDays(snapshot.as_of, p.listed_at);
+    if (age === null) continue;
+    xs.push(Math.log10(Math.max(age, ODDS_FLOOR_DAYS)));
+    ys.push(recordsToken(p) ? 1 : 0);
+    bandOf.push(BANDS.findIndex((b) => age >= b.from && (b.to === null || age < b.to)));
+  }
+  const n = xs.length;
+  const positives = ys.reduce((a, b) => a + b, 0);
+  if (n < 8) {
+    return {
+      bands,
+      overall,
+      odds: { kind: 'bands', b0: 0, b1: 0, floor_days: ODDS_FLOOR_DAYS },
+      calibration: { peers: n, positives, auc: 0.5, brier: 0, base_brier: overall * (1 - overall) },
+    };
+  }
+
+  const predBand: number[] = [];
+  const predLog: number[] = [];
+  for (let i = 0; i < n; i++) {
+    let bn = 0;
+    let bp = 0;
+    for (let j = 0; j < n; j++) {
+      if (j !== i && bandOf[j] === bandOf[i]) {
+        bn++;
+        bp += ys[j]!;
+      }
+    }
+    predBand.push(bn - 1 > 0 ? (bp - ys[i]!) / (bn - 1) : (positives - ys[i]!) / (n - 1));
+    const keepX: number[] = [];
+    const keepY: number[] = [];
+    for (let j = 0; j < n; j++) {
+      if (j !== i) {
+        keepX.push(xs[j]!);
+        keepY.push(ys[j]!);
+      }
+    }
+    const fit = logitFit(keepX, keepY);
+    predLog.push(1 / (1 + Math.exp(-(fit.b0 + fit.b1 * xs[i]!))));
+  }
+  const brierBand = mean(predBand.map((p, i) => (p - ys[i]!) ** 2));
+  const brierLog = mean(predLog.map((p, i) => (p - ys[i]!) ** 2));
+  const keepLog = brierLog < brierBand;
+  const full = logitFit(xs, ys);
+  return {
+    bands,
+    overall,
+    odds: keepLog
+      ? { kind: 'age-logistic', b0: full.b0, b1: full.b1, floor_days: ODDS_FLOOR_DAYS }
+      : { kind: 'bands', b0: 0, b1: 0, floor_days: ODDS_FLOOR_DAYS },
+    calibration: {
+      peers: n,
+      positives,
+      auc: rankAuc(keepLog ? predLog : predBand, ys),
+      brier: keepLog ? brierLog : brierBand,
+      base_brier: overall * (1 - overall),
+    },
+  };
+}
+
 /**
  * Estimate the model on the snapshot. The curve is kept only if it beats the fixed multiple;
  * each correction only if the holdout error improves over the model without it.
  */
 export function fitModel(snapshot: { protocols: SnapshotProtocol[]; as_of: string }): FittedModel {
   const rows = comparablesOf(snapshot);
-  const { bands, overall } = oddsBands(snapshot);
+  const odds = oddsEvidence(snapshot);
 
   const multiple = rows.length > 0 ? median(rows.map((r) => r.mcap_usd / r.tvl_usd)) : 1;
   const baselineError =
@@ -298,8 +450,10 @@ export function fitModel(snapshot: { protocols: SnapshotProtocol[]; as_of: strin
       { name: 'age correction on the curve residual', heldout_error: ageError, kept: ageKept },
       { name: '7-day growth correction on the residual', heldout_error: growthError, kept: growthKept },
     ],
-    bands,
-    odds_unknown_age: overall,
+    bands: odds.bands,
+    odds: odds.odds,
+    calibration: odds.calibration,
+    odds_unknown_age: odds.overall,
     unknown_age_days: UNKNOWN_AGE_DAYS,
     age_range_days: AGE_RANGE_DAYS,
     growth_scale: GROWTH_SCALE,
@@ -322,7 +476,12 @@ export function impliedFor(p: ScoringInput, asOf: string, fit: FittedModel): Imp
     age === null
       ? null
       : fit.bands.find((b) => age >= b.from_days && (b.to_days === null || age < b.to_days)) ?? null;
-  const odds = band === null ? fit.odds_unknown_age : band.odds;
+  const odds =
+    fit.odds.kind === 'age-logistic' && age !== null
+      ? 1 / (1 + Math.exp(-(fit.odds.b0 + fit.odds.b1 * Math.log10(Math.max(age, fit.odds.floor_days)))))
+      : band === null
+        ? fit.odds_unknown_age
+        : band.odds;
   const implied = Math.max(1, Math.round(curveValue * odds));
   return {
     age,
