@@ -258,7 +258,7 @@ export function buildBoard(snapshot: Snapshot, fit: FittedModel = fitModel(snaps
       token_odds: round4(s.b.odds),
       band_label: s.b.band_label,
     },
-    farm_steps: buildFarmPlan(s.p, s.b.age, s.b.implied).steps,
+    farm_steps: buildFarmPlan(s.p, s.b.age, s.b.implied, s.b.odds).steps,
   }));
 }
 

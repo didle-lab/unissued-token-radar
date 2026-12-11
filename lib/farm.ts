@@ -142,11 +142,13 @@ function render(plan: PlanStep, index: number, total: number): FarmStep {
 }
 
 /**
- * The nine-step plan for one protocol. `implied` is the row's value under the fit, and the
- * verdict compares it against everything the plan spends: farm above 2,000x, marginal above
- * 200x, skip below. The capital comes back; the fees and the hours do not.
+ * The nine-step plan for one protocol. `implied` is the row's value under the fit and `odds`
+ * the launch chance of its age band. The verdict weighs the odds: farm at half or better,
+ * marginal from a quarter, skip below — the money ratio is reported, not the verdict, because
+ * a millions-scale value against a tens-scale fee is farm for every row and says nothing.
+ * The capital comes back; the fees and the hours do not.
  */
-export function buildFarmPlan(p: SnapshotProtocol, age: number | null, implied: number): FarmPlan {
+export function buildFarmPlan(p: SnapshotProtocol, age: number | null, implied: number, odds: number): FarmPlan {
   const chain = p.chains.length > 0 ? p.chains[0]! : 'its main chain';
   const gas = gasFor(chain);
   const capital = capitalFor(p.tvl_usd);
@@ -170,10 +172,10 @@ export function buildFarmPlan(p: SnapshotProtocol, age: number | null, implied: 
   const minutes = steps.reduce((s, x) => s + x.minutes, 0);
   const hours = Math.round((minutes / 60) * 10) / 10;
   const ratio = implied / Math.max(fees, 0.01);
-  const verdict: FarmPlan['verdict'] = ratio >= 2000 ? 'farm' : ratio >= 200 ? 'marginal' : 'skip';
+  const verdict: FarmPlan['verdict'] = odds >= 0.5 ? 'farm' : odds >= 0.25 ? 'marginal' : 'skip';
   steps.push({
     when: 'at the end',
-    what: `Plan total: ${money(spent)} (${money(capital)} of capital that comes back, ${money(fees)} of fees), about ${hours} hours of work. Net against the implied value: about ${money(Math.max(0, implied - spent))}. Verdict: ${verdict.toUpperCase()} — the implied ${money(implied)} is ${ratio >= 100 ? Math.round(ratio).toLocaleString('en-US') : ratio.toFixed(1)}x what the plan spends.`,
+    what: `Plan total: ${money(spent)} (${money(capital)} of capital that comes back, ${money(fees)} of fees), about ${hours} hours of work. Net against the implied value: about ${money(Math.max(0, implied - spent))}. Verdict: ${verdict.toUpperCase()} — the age band's odds are ${(odds * 100).toFixed(0)}% and the implied ${money(implied)} is ${ratio >= 100 ? Math.round(ratio).toLocaleString('en-US') : ratio.toFixed(1)}x what the plan spends.`,
     usd: 0,
     minutes: 0,
     txs: 0,

@@ -163,15 +163,20 @@
       ),
       el('div', { class: 'asof' },
         el('strong', { text: DATA.as_of }),
-        'Snapshot day. ' + DATA.source + '. Nothing here is fetched again.'
+        'Snapshot day. ' + DATA.source.replace(/https?:\/\/\S+/g, '').trim() + '. Nothing here is fetched again.'
       )
     );
   }
 
+  function signed(c) {
+    return (c < 0 ? ' - ' : ' + ') + Math.abs(c).toFixed(2);
+  }
+
   function formulaLine() {
-    var parts = '10^(' + num(FIT.intercept) + ' + ' + num(FIT.slope) + '*log10(TVL)';
-    if (FIT.age_slope !== 0) parts += ' + ' + num(FIT.age_slope) + '*age';
-    if (FIT.growth_slope !== 0) parts += ' + ' + num(FIT.growth_slope) + '*growth';
+    var parts = '10^(' + num(FIT.intercept);
+    if (FIT.slope !== 0) parts += signed(FIT.slope) + '*log10(TVL)';
+    if (FIT.age_slope !== 0) parts += signed(FIT.age_slope) + '*age';
+    if (FIT.growth_slope !== 0) parts += signed(FIT.growth_slope) + '*growth';
     parts += ')';
     var note = 'x token odds of the age band. Both corrections stay only when a leave-one-out held-out test beats the curve without them; the fixed multiple (median mcap/tvl = ' + num(FIT.multiple, 1) + 'x) is the baseline they had to beat.';
     return el('div', { class: 'formula' },
