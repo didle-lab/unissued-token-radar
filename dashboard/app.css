@@ -105,7 +105,10 @@ h1 { font-size: 28px; font-weight: 650; letter-spacing: -0.01em; margin-top: 8px
 .check.ok { border-color: var(--accent); color: var(--accent); }
 .check.bad { border-color: var(--down); color: var(--down); }
 
-.evidence { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; margin-top: 16px; }
+.evidence { display: grid; grid-template-columns: 1.2fr 1fr 1.1fr; gap: 16px; margin-top: 16px; align-items: start; }
+.evidence table { font-size: 12px; }
+.evidence th, .evidence td { padding: 5px 8px; }
+.evidence .sub { font-size: 11px; }
 .panel {
   background: var(--paper);
   border: 1px solid var(--line);

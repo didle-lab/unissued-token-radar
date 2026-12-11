@@ -558,11 +558,11 @@
     wrap.appendChild(tiles());
     wrap.appendChild(accountingLine());
     wrap.appendChild(checkStrip());
+    if (selected) wrap.appendChild(detail(selected));
     wrap.appendChild(el('div', { class: 'evidence' }, termsTable(), bandsTable(), calibrationTable()));
     wrap.appendChild(controls(list.length));
     if (state.tab === 'live') wrap.appendChild(liveTable());
-    else if (selected) wrap.appendChild(detail(selected));
-    else wrap.appendChild(boardTable(list));
+    else if (!selected) wrap.appendChild(boardTable(list));
     app.appendChild(wrap);
     app.setAttribute('aria-busy', 'false');
   }
